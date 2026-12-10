@@ -22,6 +22,7 @@ DOWNLOAD_OPTION_KEYS = frozenset({
 })
 
 DOWNLOAD_SETTING_KEYS = frozenset({
+    'audio_quality',
     'album_tag_mode',
     'audio_metadata_tags',
     'create_nomedia_file',

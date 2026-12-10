@@ -1,13 +1,70 @@
 import tempfile
+import struct
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from core.downloader import ensure_audio_format, postprocess_audio_file
+from core.downloader import ensure_audio_format, normalize_m4a_container, postprocess_audio_file
 
 
 class MediaPostprocessingTests(unittest.TestCase):
+    def test_fragmented_m4a_is_remuxed_without_reencoding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "track.m4a"
+            source.write_bytes(struct.pack(">I4s", 8, b"ftyp") + struct.pack(">I4s", 8, b"moof"))
+            regular = struct.pack(">I4s", 8, b"ftyp") + struct.pack(">I4s", 8, b"moov")
+
+            def run_ffmpeg(command, **_kwargs):
+                Path(command[-1]).write_bytes(regular)
+                return SimpleNamespace(returncode=0)
+
+            with patch("subprocess.run", side_effect=run_ffmpeg) as run:
+                normalize_m4a_container(source)
+            self.assertEqual(source.read_bytes(), regular)
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index("-c") + 1], "copy")
+            self.assertEqual(list(Path(folder).iterdir()), [source])
+
+    def test_failed_m4a_remux_keeps_original_and_raises(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "track.m4a"
+            original = struct.pack(">I4s", 8, b"moof")
+            source.write_bytes(original)
+            with patch("subprocess.run", return_value=SimpleNamespace(returncode=1)):
+                with self.assertRaisesRegex(RuntimeError, "original file retained"):
+                    normalize_m4a_container(source)
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(list(Path(folder).iterdir()), [source])
+
+    def test_regular_m4a_does_not_run_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "track.m4a"
+            original = struct.pack(">I4s", 8, b"ftyp") + struct.pack(">I4s", 8, b"moov")
+            source.write_bytes(original)
+            with patch("subprocess.run") as run:
+                normalize_m4a_container(source)
+            run.assert_not_called()
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_locked_m4a_remux_raises_without_replacing_original(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "track.m4a"
+            original = struct.pack(">I4s", 8, b"moof")
+            source.write_bytes(original)
+
+            def run_ffmpeg(command, **_kwargs):
+                Path(command[-1]).write_bytes(b"normalized result")
+                return SimpleNamespace(returncode=0)
+
+            with patch("subprocess.run", side_effect=run_ffmpeg), patch(
+                "core.downloader.os.replace", side_effect=PermissionError("locked")
+            ), patch("core.downloader.time.sleep"):
+                with self.assertRaisesRegex(RuntimeError, "locked"):
+                    normalize_m4a_container(source)
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(list(Path(folder).iterdir()), [source])
+
     def test_ensure_audio_format_returns_matching_format_without_running_ffmpeg(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir) / "track.mp3"
@@ -43,6 +100,25 @@ class MediaPostprocessingTests(unittest.TestCase):
             ])
             self.assertEqual(command[8], "0")
             self.assertEqual(command[9], str(target))
+
+    def test_ensure_audio_format_transcodes_webm_to_m4a(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "track.webm"
+            source.write_bytes(b"audio")
+
+            def run_ffmpeg(command, **_kwargs):
+                Path(command[-1]).write_bytes(b"a" * 1001)
+                return SimpleNamespace(returncode=0)
+
+            with patch("core.downloader.get_ffmpeg_path", return_value="ffmpeg.exe"), patch(
+                "subprocess.run", side_effect=run_ffmpeg
+            ) as run:
+                result = ensure_audio_format(source, ".m4a")
+
+            self.assertEqual(result, source.with_suffix(".m4a"))
+            self.assertFalse(source.exists())
+            command = run.call_args.args[0]
+            self.assertEqual(command[5:9], ["-c:a", "aac", "-b:a", "256k"])
 
     def test_ensure_audio_format_keeps_source_when_ffmpeg_fails(self):
         with tempfile.TemporaryDirectory() as temp_dir:

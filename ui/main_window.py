@@ -54,6 +54,10 @@ from core.downloader import (
     clear_kept_orphans,
 )
 from core.constants import APP_VERSION
+from core.media_options import (
+    AUDIO_FORMATS, AUDIO_QUALITIES, VIDEO_CONTAINERS, VIDEO_CODECS,
+    VIDEO_QUALITIES, PROFILE_KEYS, compatible_video_codecs, media_defaults,
+)
 from core.utils import clean_filename_for_all_devices
 from core.settings import SettingsManager, get_app_data_dir
 from core.queue_state import load_pending_queue, save_pending_queue
@@ -681,7 +685,7 @@ class MainWindow(QMainWindow):
             if widget.status_state not in ("Success", "Error", "Unavailable"):
                 data = dict(widget.item_data)
                 data["media_type"] = widget.format_combo.currentText()
-                if not data.get("download_options"):
+                if not (data.get("download_options") or {}).get("source_url"):
                     media_type = data["media_type"]
                     is_audio = media_type.startswith("Audio")
                     specific_subs = data.get("specific_subs")
@@ -693,10 +697,11 @@ class MainWindow(QMainWindow):
                     else:
                         subtitles = {"download": specific_subs != "None", "langs": specific_subs}
                     source_url = data.get("original_url") or data.get("url")
+                    previous_options = data.get("download_options") or {}
                     data["download_options"] = {
                         "source_url": source_url,
                         "output_dir": str(data.get("playlist_output_dir") or self.settings.get("download_path")),
-                        "quality": self.settings.get_quality(detect_platform_name(source_url)),
+                        "quality": media_defaults(self.settings, "Audio" if is_audio else "Video", detect_platform_name(source_url))["quality"],
                         "subtitles": subtitles,
                         "speed_limit": self.settings.get("speed_limit", "Unlimited"),
                         "naming_pattern": self.settings.get("naming_pattern", "{artist} - {title}") if is_audio else self.settings.get("video_naming_pattern", "{title}"),
@@ -706,6 +711,12 @@ class MainWindow(QMainWindow):
                         "thumbnail": data.get("thumbnail"),
                         "settings": snapshot_download_settings(self.settings),
                     }
+                    data["download_options"].update(previous_options)
+                    data["download_options"]["settings"] = {
+                        **snapshot_download_settings(self.settings),
+                        **(previous_options.get("settings") or {}),
+                    }
+                    widget.item_data["download_options"] = data["download_options"]
                 items.append(data)
         try:
             save_pending_queue(items)
@@ -923,6 +934,7 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._update_quality_columns()
         if hasattr(self, 'loading_overlay') and self.loading_overlay:
             self.loading_overlay.resize(self.size())
         toast = getattr(self, '_active_toast', None)
@@ -932,6 +944,19 @@ class MainWindow(QMainWindow):
                     toast.reposition()
             except (RuntimeError, Exception):
                 self._active_toast = None
+
+    def _update_quality_columns(self):
+        if not hasattr(self, "_quality_groups"):
+            return
+        columns = 2 if self.width() >= 1050 else 1
+        if columns == self._quality_columns:
+            return
+        self._quality_columns = columns
+        for index, group in enumerate(self._quality_groups):
+            self.quality_grid.removeWidget(group)
+            self.quality_grid.addWidget(group, index // columns, index % columns)
+        self.quality_grid.setColumnStretch(0, 1)
+        self.quality_grid.setColumnStretch(1, 1 if columns == 2 else 0)
 
     def setup_tray(self):
         self.tray_icon = QSystemTrayIcon(self)
@@ -1031,6 +1056,44 @@ class MainWindow(QMainWindow):
         self.format_combo.currentIndexChanged.connect(self.on_main_format_combo_changed)
         queue_layout.addWidget(self.format_combo)
 
+        self.queue_options_row = QWidget()
+        options_layout = QHBoxLayout(self.queue_options_row)
+        options_layout.setContentsMargins(0, 0, 0, 0)
+        self.lbl_queue_audio_format = QLabel("Audio format:")
+        options_layout.addWidget(self.lbl_queue_audio_format)
+        self.queue_audio_format_combo = QComboBox()
+        self.queue_audio_format_combo.wheelEvent = lambda event: event.ignore()
+        self.queue_audio_format_combo.addItems(AUDIO_FORMATS)
+        self.queue_audio_format_combo.setToolTip("Applies to pending audio items. Original preserves source audio without re-encoding.")
+        self.queue_audio_format_combo.currentTextChanged.connect(self.on_queue_audio_format_changed)
+        options_layout.addWidget(self.queue_audio_format_combo)
+        self.lbl_queue_audio_quality = QLabel("Sound quality:")
+        self.queue_audio_quality_combo = QComboBox()
+        self.queue_audio_quality_combo.addItems(AUDIO_QUALITIES)
+        options_layout.addWidget(self.lbl_queue_audio_quality)
+        options_layout.addWidget(self.queue_audio_quality_combo)
+        self.lbl_queue_video_container = QLabel("Container:")
+        self.queue_video_container_combo = QComboBox()
+        self.queue_video_container_combo.addItems(VIDEO_CONTAINERS)
+        self.lbl_queue_video_codec = QLabel("Codec:")
+        self.queue_video_codec_combo = QComboBox()
+        self.queue_video_codec_combo.addItems(VIDEO_CODECS)
+        self.lbl_queue_video_quality = QLabel("Max resolution:")
+        self.queue_video_quality_combo = QComboBox()
+        self.queue_video_quality_combo.addItems(VIDEO_QUALITIES)
+        for label, combo in (
+            (self.lbl_queue_video_container, self.queue_video_container_combo),
+            (self.lbl_queue_video_codec, self.queue_video_codec_combo),
+            (self.lbl_queue_video_quality, self.queue_video_quality_combo),
+        ):
+            options_layout.addWidget(label)
+            options_layout.addWidget(combo)
+            combo.currentTextChanged.connect(self.on_queue_output_options_changed)
+        self.queue_audio_quality_combo.currentTextChanged.connect(self.on_queue_output_options_changed)
+        self.queue_audio_quality_combo.setToolTip("Lossy output bitrate; cannot improve source quality")
+        options_layout.addStretch()
+        self.queue_options_row.hide()
+
         self.lbl_main_subs = QLabel(" Subs/Lyrics:")
         queue_layout.addWidget(self.lbl_main_subs)
         self.subs_combo = QComboBox()
@@ -1047,6 +1110,7 @@ class MainWindow(QMainWindow):
         queue_layout.addWidget(self.btn_add_queue)
 
         layout.addLayout(queue_layout)
+        layout.addWidget(self.queue_options_row)
 
         # Status Label below Queue Area
         self.status_label = QLabel("Ready")
@@ -1516,7 +1580,8 @@ class MainWindow(QMainWindow):
             badge_kept_html = f"  <span style='color: #d9b66d; font-weight: bold; background-color: #2b2414; padding: 2px 6px; border-radius: 0px; border: 1px solid #6e5a29;'>{kept_count} kept</span>" if kept_count > 0 else ""
 
             last_sync_str = p.get('last_synced', 'Never')
-            meta_lbl = QLabel(f"In Folder: {count_str}{badge_html}{badge_removed_html}{badge_kept_html}  <span style='color: #354a38;'>•</span>  <span style='color: #aab7aa;'>Synced: {last_sync_str}</span>")
+            audio_label = f"  •  Audio: {p.get('audio_format', 'mp3').upper()}" if p.get('media_type', 'Audio') == 'Audio' else ""
+            meta_lbl = QLabel(f"In Folder: {count_str}{badge_html}{badge_removed_html}{badge_kept_html}{audio_label}  <span style='color: #354a38;'>•</span>  <span style='color: #aab7aa;'>Synced: {last_sync_str}</span>")
             meta_lbl.setTextFormat(Qt.TextFormat.RichText)
             meta_lbl.setStyleSheet(f"font-size: 11px; color: {status_color}; font-weight: 500; background: transparent;")
             meta_lbl.setWordWrap(True)
@@ -1573,6 +1638,14 @@ class MainWindow(QMainWindow):
                 act_sync = menu.addAction("Sync Playlist")
                 act_reindex = menu.addAction("Re-index Tracks (1..N)")
                 act_redownload = menu.addAction("Re-download from Scratch...")
+                audio_actions = {}
+                if pl.get('media_type', 'Audio') == 'Audio':
+                    audio_menu = menu.addMenu("Audio Format")
+                    for audio_format in (value.lower() for value in AUDIO_FORMATS):
+                        action = audio_menu.addAction(audio_format.upper())
+                        action.setCheckable(True)
+                        action.setChecked(pl.get('audio_format', 'mp3') == audio_format)
+                        audio_actions[action] = audio_format
                 act_folder = menu.addAction("Open Folder")
                 act_reset_k = None
                 if k_cnt > 0:
@@ -1586,6 +1659,8 @@ class MainWindow(QMainWindow):
                     self.reindex_tracked_playlist(pl)
                 elif chosen == act_redownload:
                     self.redownload_tracked_playlist(pl)
+                elif chosen in audio_actions:
+                    self.set_tracked_playlist_audio_format(pl, audio_actions[chosen])
                 elif chosen == act_folder:
                     QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
                 elif act_reset_k and chosen == act_reset_k:
@@ -1685,6 +1760,13 @@ class MainWindow(QMainWindow):
         type_combo.addItems(["Select Type...", "Audio", "Video"])
         form.addRow("Default Type:", type_combo)
 
+        audio_combo = QComboBox()
+        audio_combo.addItems(AUDIO_FORMATS)
+        audio_combo.setCurrentText(media_defaults(self.settings, "Audio")["media_type"][7:-1])
+        form.addRow("Audio Format:", audio_combo)
+        audio_combo.setEnabled(False)
+        type_combo.currentTextChanged.connect(lambda text: audio_combo.setEnabled(text == "Audio"))
+
         d_layout.addLayout(form)
 
         btn_box = QHBoxLayout()
@@ -1744,10 +1826,21 @@ class MainWindow(QMainWindow):
                 thumbnail=thumb,
                 track_count=count,
                 media_type=type_combo.currentText(),
-                format_compat=active_compat
+                format_compat=active_compat,
+                audio_format=audio_combo.currentText().lower(),
             )
             self.refresh_playlists_ui()
             self.status_label.setText(f"Tracked playlist '{title}' added.")
+
+    def set_tracked_playlist_audio_format(self, playlist: dict, audio_format: str):
+        if playlist.get('url') in getattr(self, '_active_sync_urls', set()):
+            self.status_label.setText("Wait for playlist sync to finish before changing audio format.")
+            return
+        if self.playlists_mgr.set_audio_format(playlist.get('url'), audio_format):
+            self.refresh_playlists_ui()
+            self.status_label.setText(
+                f"New downloads in '{playlist.get('title', 'Playlist')}' will use {audio_format.upper()}."
+            )
 
     def remove_tracked_playlist(self, url: str):
         reply = QMessageBox.question(self, "Remove Playlist", "Remove this playlist from tracking?\n(Your downloaded files will not be deleted)", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
@@ -2238,7 +2331,7 @@ class MainWindow(QMainWindow):
             outer.setContentsMargins(0, 10, 0, 20)
             content = QWidget()
             content.setObjectName("SettingsContainer")
-            content.setMaximumWidth(820)
+            content.setMaximumWidth(1040 if name == "Quality" else 820)
             page_layout = QVBoxLayout(content)
             page_layout.setSpacing(16)
             page_layout.setContentsMargins(18, 14, 18, 16)
@@ -2249,9 +2342,9 @@ class MainWindow(QMainWindow):
             hint.setWordWrap(True)
             hint.setStyleSheet("color: #aab7aa; font-size: 12px;")
             page_layout.addWidget(hint)
-            outer.addStretch(1)
-            outer.addWidget(content)
-            outer.addStretch(1)
+            outer.addStretch(0 if name == "Quality" else 1)
+            outer.addWidget(content, 1 if name == "Quality" else 0)
+            outer.addStretch(0 if name == "Quality" else 1)
             scroll.setWidget(wrapper)
             self.settings_sections.addTab(scroll, name.upper())
             return page_layout
@@ -2259,8 +2352,8 @@ class MainWindow(QMainWindow):
         pages = {
             "General": add_settings_page("General", "Appearance, download location, and general behavior."),
             "Audio": add_settings_page("Audio", "Audio naming, artwork, lyrics, and metadata."),
-            "Video": add_settings_page("Video", "Video naming, codecs, subtitles, and metadata."),
-            "Quality": add_settings_page("Quality", "Default quality for each platform."),
+            "Video": add_settings_page("Video", "Video naming, subtitles, and metadata."),
+            "Quality": add_settings_page("Quality", "Audio and video defaults. Platform quality overrides are optional."),
             "Access": add_settings_page("Access", "YouTube authentication and cookie source."),
             "Maintenance": add_settings_page("Maintenance", "Updates, diagnostics, storage cleanup, and backups."),
         }
@@ -2584,31 +2677,6 @@ class MainWindow(QMainWindow):
         video_layout.addLayout(v_badges_row)
 
         # Preferred Container & Codec
-        v_fmt_layout = QGridLayout()
-        v_fmt_layout.setHorizontalSpacing(20)
-        v_fmt_layout.setVerticalSpacing(8)
-
-        v_fmt_layout.addWidget(QLabel("Preferred Container:"), 0, 0)
-        self.v_container_combo = make_combo(["MP4 (Universal Compatibility)", "MKV (Matroska)"])
-        curr_vc = self.settings.get('video_container', 'mp4')
-        self.v_container_combo.setCurrentIndex(1 if curr_vc == 'mkv' else 0)
-        self.v_container_combo.currentIndexChanged.connect(
-            lambda: self.settings.set('video_container', 'mkv' if self.v_container_combo.currentIndex() == 1 else 'mp4')
-        )
-        v_fmt_layout.addWidget(self.v_container_combo, 0, 1)
-
-        v_fmt_layout.addWidget(QLabel("Preferred Video Codec:"), 1, 0)
-        self.v_codec_combo = make_combo(["Auto (Best Quality)", "H.264 / AVC (Maximum Compatibility)", "H.265 / HEVC (High Efficiency)", "VP9 / AV1 (Highest Resolution 4K+)"])
-        curr_vcodec = self.settings.get('video_codec', 'auto')
-        codec_map = {'auto': 0, 'h264': 1, 'h265': 2, 'vp9_av1': 3}
-        self.v_codec_combo.setCurrentIndex(codec_map.get(curr_vcodec, 0))
-        self.v_codec_combo.currentIndexChanged.connect(
-            lambda: self.settings.set('video_codec', ['auto', 'h264', 'h265', 'vp9_av1'][self.v_codec_combo.currentIndex()])
-        )
-        v_fmt_layout.addWidget(self.v_codec_combo, 1, 1)
-        v_fmt_layout.setColumnStretch(1, 1)
-        video_layout.addLayout(v_fmt_layout)
-
         # Subtitles (Video)
         v_subs_section = QVBoxLayout()
         v_subs_section.setSpacing(6)
@@ -2768,33 +2836,104 @@ class MainWindow(QMainWindow):
 
         # 6. Quality Settings
         layout = pages["Quality"]
-        lbl_quality = QLabel("Quality Settings")
-        lbl_quality.setStyleSheet("font-weight: bold; color: #aab7aa; margin-top: 8px; margin-bottom: 2px;")
-        layout.addWidget(lbl_quality)
-        quality_grid = QGridLayout()
-        quality_grid.setHorizontalSpacing(20)
-        quality_grid.setVerticalSpacing(8)
+        self.quality_grid = QGridLayout()
+        self.quality_grid.setHorizontalSpacing(20)
+        self.quality_grid.setVerticalSpacing(20)
+        self._quality_groups = []
+        self._quality_columns = 0
+        layout.addLayout(self.quality_grid)
 
-        platforms = [
-            ("YouTube", ["Best video", "Audio only (MP3)", "144p", "240p", "360p", "480p", "720p (HD)", "1080p (Full HD)", "1440p (2K)", "2160p (4K)"]),
-            ("Twitch", ["Source (Best)", "1080p", "720p", "480p", "360p", "160p", "Audio only (MP3)"]),
-            ("SoundCloud", ["Best Audio", "Worst Audio"]),
-            ("Spotify", ["Best Audio", "Worst Audio"]),
-            ("Facebook", ["Best video", "1080p", "720p", "480p", "360p", "240p", "Audio only (MP3)"]),
-            ("Instagram", ["Best video", "1080p", "720p", "Audio only (MP3)"]),
-            ("Twitter (X)", ["Best video", "1080p", "720p", "480p", "Audio only (MP3)"]),
-            ("TikTok", ["Best video", "1080p", "720p", "Audio only (MP3)"])
-        ]
+        def add_quality_group(group):
+            self._quality_groups.append(group)
 
-        for i, (plat, options) in enumerate(platforms):
-            quality_grid.addWidget(QLabel(plat + ":"), i // 2, (i % 2) * 3)
-            combo = make_combo(options)
-            combo.setCurrentText(self.settings.get_quality(plat))
-            combo.currentTextChanged.connect(lambda t, p=plat: self.settings.set_quality(p, t))
-            quality_grid.addWidget(combo, i // 2, (i % 2) * 3 + 1)
-            quality_grid.setColumnStretch((i % 2) * 3 + 2, 1)
+        def configure_quality_form(form):
+            form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+            form.setFormAlignment(Qt.AlignmentFlag.AlignTop)
+            form.setHorizontalSpacing(14)
+            form.setVerticalSpacing(10)
 
-        layout.addLayout(quality_grid)
+        audio_group = QGroupBox("Audio output")
+        audio_form = QFormLayout(audio_group)
+        configure_quality_form(audio_form)
+        self.default_audio_format_combo = make_combo(AUDIO_FORMATS)
+        audio_profile = media_defaults(self.settings, "Audio")
+        self.default_audio_format_combo.setCurrentText(audio_profile["media_type"][7:-1])
+        self.default_audio_quality_combo = make_combo(AUDIO_QUALITIES)
+        self.default_audio_quality_combo.setCurrentText(audio_profile["quality"])
+        self.default_audio_quality_combo.setEnabled(self.default_audio_format_combo.currentText() not in ("FLAC", "WAV", "Original"))
+        def save_audio_format(text):
+            self.settings.set("audio_format", text.lower())
+            self.default_audio_quality_combo.setEnabled(text not in ("FLAC", "WAV", "Original"))
+        self.default_audio_format_combo.currentTextChanged.connect(save_audio_format)
+        self.default_audio_quality_combo.currentTextChanged.connect(lambda text: self.settings.set("audio_quality", text))
+        audio_form.addRow("Default format:", self.default_audio_format_combo)
+        audio_form.addRow("Sound quality:", self.default_audio_quality_combo)
+        audio_hint = QLabel("Original preserves source audio without re-encoding. Bitrate is disabled for Original, FLAC and WAV.")
+        audio_hint.setToolTip("AAC is kept in M4A; Opus is remuxed to .opus. These modes cannot restore detail lost in the source. Original ignores bitrate and platform quality overrides.")
+        audio_hint.setWordWrap(True)
+        audio_form.addRow(audio_hint)
+        add_quality_group(audio_group)
+
+        video_group = QGroupBox("Video output")
+        video_form = QFormLayout(video_group)
+        configure_quality_form(video_form)
+        self.v_container_combo = make_combo(VIDEO_CONTAINERS)
+        self.v_container_combo.setCurrentText(next(
+            (label for label in VIDEO_CONTAINERS if label.lower() == self.settings.get("video_container", "mp4")), "MP4"
+        ))
+        self.v_codec_combo = make_combo(compatible_video_codecs(self.v_container_combo.currentText()))
+        self.v_codec_combo.setCurrentText(media_defaults(self.settings, "Video")["video_codec"])
+        def save_video_container(text):
+            self.settings.set("video_container", text.lower())
+            previous = self.v_codec_combo.currentText()
+            choices = compatible_video_codecs(text)
+            self.v_codec_combo.blockSignals(True)
+            self.v_codec_combo.clear()
+            self.v_codec_combo.addItems(choices)
+            self.v_codec_combo.setCurrentText(previous if previous in choices else "auto")
+            self.v_codec_combo.blockSignals(False)
+            self.settings.set("video_codec", self.v_codec_combo.currentText())
+        self.v_container_combo.currentTextChanged.connect(save_video_container)
+        self.v_codec_combo.currentTextChanged.connect(lambda text: self.settings.set("video_codec", text))
+        self.default_video_quality_combo = make_combo(VIDEO_QUALITIES)
+        self.default_video_quality_combo.setCurrentText(media_defaults(self.settings, "Video")["quality"])
+        self.default_video_quality_combo.currentTextChanged.connect(lambda text: self.settings.set("video_quality", text))
+        video_form.addRow("Default container:", self.v_container_combo)
+        video_form.addRow("Video codec:", self.v_codec_combo)
+        video_form.addRow("Maximum resolution:", self.default_video_quality_combo)
+        video_hint = QLabel(
+            "Resolution is a maximum, not an upscale request. Video is not re-encoded."
+        )
+        video_hint.setToolTip(
+            "Unavailable codec/resolution combinations fail instead of exceeding the limit. "
+            "WebM uses VP9/AV1 with Opus/Vorbis and does not embed cover art."
+        )
+        video_hint.setWordWrap(True)
+        video_form.addRow(video_hint)
+        add_quality_group(video_group)
+
+        self.platform_quality_combos = {}
+        for category, choices in (("Audio", AUDIO_QUALITIES), ("Video", VIDEO_QUALITIES)):
+            group = QGroupBox(f"{category} quality by platform")
+            form = QFormLayout(group)
+            configure_quality_form(form)
+            key = f"{category.lower()}_quality_settings"
+            for platform in ("YouTube", "Twitch", "SoundCloud", "Spotify", "Facebook", "Instagram", "Twitter (X)", "TikTok"):
+                combo = make_combo(("Default",) + tuple(choices))
+                combo.setCurrentText((self.settings.get(key, {}) or {}).get(platform, "Default"))
+                def save_platform(text, setting_key=key, name=platform):
+                    values = dict(self.settings.get(setting_key, {}) or {})
+                    if text == "Default":
+                        values.pop(name, None)
+                    else:
+                        values[name] = text
+                    self.settings.set(setting_key, values)
+                combo.currentTextChanged.connect(save_platform)
+                form.addRow(f"{platform}:", combo)
+                self.platform_quality_combos[(category, platform)] = combo
+            add_quality_group(group)
+        self._update_quality_columns()
 
         # 7. YouTube Authentication (Cookies)
         layout = pages["Access"]
@@ -3398,14 +3537,16 @@ class MainWindow(QMainWindow):
                 for link in links:
                     if link:
                         platform = detect_platform_name(link)
-                        self._add_single_item_to_queue({
+                        item = {
                             'url': link,
                             'title': "Fetching media info...", 
                             'uploader': "Loading artist...",
                             'platform': platform,
                             'media_type_category': selected_type,
-                            'media_type': "Audio (Best)" if selected_type == "Audio" else "Video (Best)"
-                        }, batch=True)
+                            'media_type': self._queue_audio_media_type() if selected_type == "Audio" else "Video (Best)"
+                        }
+                        self._set_item_output_profile(item, self._queue_output_profile(selected_type))
+                        self._add_single_item_to_queue(item, batch=True)
                         added_count += 1
                 self.queue_container.setUpdatesEnabled(True)
                 self._save_queue()
@@ -3487,11 +3628,95 @@ class MainWindow(QMainWindow):
         self.clear_format_combo_highlight()
         self.update_main_subs_combo_state()
         new_type = self.format_combo.currentText()
+        self.queue_options_row.setVisible(new_type in ("Audio", "Video"))
+        for widget in (self.lbl_queue_audio_format, self.queue_audio_format_combo,
+                       self.lbl_queue_audio_quality, self.queue_audio_quality_combo):
+            widget.setVisible(new_type == "Audio")
+        for widget in (self.lbl_queue_video_container, self.queue_video_container_combo,
+                       self.lbl_queue_video_codec, self.queue_video_codec_combo,
+                       self.lbl_queue_video_quality, self.queue_video_quality_combo):
+            widget.setVisible(new_type == "Video")
         if new_type in ("Audio", "Video"):
+            profile = media_defaults(self.settings, new_type, detect_platform_name(self.url_input.text()))
+            self._updating_output_options = True
+            try:
+                if new_type == "Audio":
+                    self.queue_audio_format_combo.setCurrentText(profile["media_type"][7:-1])
+                    self.queue_audio_quality_combo.setCurrentText(profile["quality"])
+                else:
+                    self.queue_video_container_combo.setCurrentText(next(
+                        (label for label in VIDEO_CONTAINERS if label.lower() == profile["video_container"]), "MP4"
+                    ))
+                    self._refresh_queue_video_codecs(profile["video_codec"])
+                    self.queue_video_quality_combo.setCurrentText(profile["quality"])
+            finally:
+                self._updating_output_options = False
             for widget in self.download_queue:
                 if widget.status_state == "Pending" and hasattr(widget, 'set_media_category'):
                     widget.set_media_category(new_type)
-            self._save_queue()
+            self.on_queue_output_options_changed()
+
+    def _queue_audio_media_type(self):
+        return f"Audio ({self.queue_audio_format_combo.currentText()})"
+
+    def on_queue_audio_format_changed(self, _text):
+        self.on_queue_output_options_changed()
+
+    def _refresh_queue_video_codecs(self, preferred=None):
+        combo = self.queue_video_codec_combo
+        selected = preferred or combo.currentText()
+        choices = compatible_video_codecs(self.queue_video_container_combo.currentText())
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(choices)
+        combo.setCurrentText(selected if selected in choices else "auto")
+        combo.blockSignals(False)
+
+    def _queue_output_profile(self, category=None):
+        category = category or self.format_combo.currentText()
+        if category == "Audio":
+            quality = "Best available" if self.queue_audio_format_combo.currentText() == "Original" else self.queue_audio_quality_combo.currentText()
+            return {
+                "media_type": self._queue_audio_media_type(),
+                "quality": quality,
+                "audio_quality": quality,
+            }
+        return {
+            "media_type": "Video (Best)",
+            "quality": self.queue_video_quality_combo.currentText(),
+            "video_container": self.queue_video_container_combo.currentText().lower(),
+            "video_codec": self.queue_video_codec_combo.currentText(),
+        }
+
+    def on_queue_output_options_changed(self, *_args):
+        if getattr(self, "_updating_output_options", False):
+            return
+        category = self.format_combo.currentText()
+        if category not in ("Audio", "Video"):
+            return
+        self._refresh_queue_video_codecs()
+        self.queue_audio_quality_combo.setEnabled(
+            self.queue_audio_format_combo.currentText() not in ("FLAC", "WAV", "Original")
+        )
+        profile = self._queue_output_profile(category)
+        for widget in self.download_queue:
+            if widget.status_state == "Pending" and widget.item_data.get("media_type_category") == category:
+                self._set_item_output_profile(widget.item_data, profile)
+                widget.format_combo.setCurrentText(profile["media_type"])
+        self._save_queue()
+
+    def _set_item_output_profile(self, item_data, profile):
+        options = sanitize_download_options(item_data.get("download_options")) or {}
+        item_data["download_options"] = options
+        options["quality"] = profile["quality"]
+        options["media_type"] = profile["media_type"]
+        output_settings = options.get("settings")
+        if not isinstance(output_settings, dict):
+            output_settings = {}
+            options["settings"] = output_settings
+        for key in PROFILE_KEYS:
+            if key in profile:
+                output_settings[key] = profile[key]
 
     def on_main_subs_combo_changed(self, text):
         if text and text != "None" and hasattr(self, 'subs_combo') and not self.subs_combo.isHidden():
@@ -3779,7 +4004,15 @@ class MainWindow(QMainWindow):
         self.btn_add_queue.setEnabled(False)
         self.loading_overlay.show_loading("Fetching Media Info...", f"Connecting to {platform}...")
 
-        worker = FetchPreviewWorker(url, context={'url': url, 'selected_type': selected_type}, cookies=self.get_cookies_config())
+        worker = FetchPreviewWorker(
+            url,
+            context={
+                'url': url, 'selected_type': selected_type,
+                'audio_media_type': self._queue_audio_media_type() if selected_type == "Audio" else None,
+                'output_profile': self._queue_output_profile(selected_type),
+            },
+            cookies=self.get_cookies_config(),
+        )
         worker.finished_signal.connect(self._on_queue_preview_ready)
         worker.error_signal.connect(lambda err, ctx: self._on_queue_preview_error(err))
         if not hasattr(self, '_preview_workers'):
@@ -3798,6 +4031,8 @@ class MainWindow(QMainWindow):
         self.btn_add_queue.setEnabled(True)
         url = ctx.get('url')
         selected_type = ctx.get('selected_type')
+        audio_media_type = ctx.get('audio_media_type') or self._queue_audio_media_type()
+        output_profile = ctx.get('output_profile') or self._queue_output_profile(selected_type)
 
         if preview:
             if preview.get('is_playlist'):
@@ -3890,7 +4125,8 @@ class MainWindow(QMainWindow):
                     entry['playlist_index'] = count - i
                     entry['playlist_count'] = count
                     entry['media_type_category'] = selected_type
-                    entry['media_type'] = "Audio (Best)" if selected_type == "Audio" else "Video (Best)"
+                    entry['media_type'] = audio_media_type if selected_type == "Audio" else "Video (Best)"
+                    self._set_item_output_profile(entry, output_profile)
 
                     vid = entry.get('url', '').split('v=')[-1].split('&')[0]
                     author = entry.get('uploader') or entry.get('channel') or entry.get('artist') or ""
@@ -3914,7 +4150,8 @@ class MainWindow(QMainWindow):
                 else:
                     preview['url'] = url
                 preview['media_type_category'] = selected_type
-                preview['media_type'] = "Audio (Best)" if selected_type == "Audio" else "Video (Best)"
+                preview['media_type'] = audio_media_type if selected_type == "Audio" else "Video (Best)"
+                self._set_item_output_profile(preview, output_profile)
                 self._add_single_item_to_queue(preview)
                 self.status_label.setText("Added to queue.")
         else:
@@ -3932,6 +4169,11 @@ class MainWindow(QMainWindow):
         if not info_dict.get('media_type'):
             info_dict['media_type'] = "Audio (Best)" if selected_category == "Audio" else "Video (Best)"
         media_type = info_dict['media_type']
+        if not info_dict.get("download_options"):
+            category = "Audio" if selected_category == "Audio" else "Video"
+            profile = media_defaults(self.settings, category, detect_platform_name(url))
+            profile["media_type"] = media_type
+            self._set_item_output_profile(info_dict, profile)
 
         # Fast O(1) deduplication
         if not hasattr(self, '_queue_url_set'):

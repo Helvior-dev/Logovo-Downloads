@@ -107,12 +107,19 @@ def get_video_preview(url: str, cookies: dict = None) -> dict:
         if sp_res:
             return sp_res
 
-    clean_url = clean_media_url(url, keep_list=True)
+    # Music /browse/MP... albums need yt-dlp's music-specific album resolver.
+    # Replacing the hostname makes them look like nonexistent YouTube channels.
+    clean_url = clean_media_url(url, keep_list=True, preserve_music=True)
     ydl_opts = {
         'quiet': True,
         'no_warnings': True,
         'skip_download': True,
         'extract_flat': 'in_playlist',
+        # Preview gathers metadata, not a video+audio download. Authenticated
+        # music can expose only audio formats; that must not fail the preview.
+        'format': 'best/bestaudio/bestvideo',
+        'ignore_no_formats_error': True,
+        'remote_components': ['ejs:github'],
         'color': 'no_color',
         'http_headers': {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -126,6 +133,8 @@ def get_video_preview(url: str, cookies: dict = None) -> dict:
             cookie_path = cookies.get('file')
             if cookie_path and is_valid_netscape_cookies(cookie_path):
                 ydl_opts['cookiefile'] = cookie_path
+        if 'cookiefile' in ydl_opts or 'cookiesfrombrowser' in ydl_opts:
+            ydl_opts['extractor_args'] = {'youtube': {'player_client': ['default', 'web_music']}}
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(clean_url, download=False)
@@ -159,7 +168,8 @@ def get_video_preview(url: str, cookies: dict = None) -> dict:
                         if not playlist_thumb and thumbnail_url:
                             playlist_thumb = thumbnail_url
                             
-                        track_url = f"https://www.youtube.com/watch?v={entry_id}" if entry_id and len(entry_id) == 11 else clean_media_url(entry.get('url', clean_url))
+                        youtube_host = "music.youtube.com" if "music.youtube.com" in clean_url else "www.youtube.com"
+                        track_url = f"https://{youtube_host}/watch?v={entry_id}" if entry_id and len(entry_id) == 11 else clean_media_url(entry.get('url', clean_url), preserve_music=True)
 
                         entries.append({
                             'title': e_title,
@@ -183,6 +193,14 @@ def get_video_preview(url: str, cookies: dict = None) -> dict:
                 }
             
             # Extract available subtitles for single video
+            if "formats" in info and not any(
+                item.get("acodec") not in (None, "none") or item.get("vcodec") not in (None, "none", "images")
+                for item in info["formats"]
+            ):
+                raise ValueError(
+                    "YouTube returned metadata but no playable streams. "
+                    "Check yt-dlp/EJS compatibility and the configured cookie session."
+                )
             subs_available = []
             if 'subtitles' in info:
                 for k in info['subtitles'].keys():

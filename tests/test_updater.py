@@ -31,10 +31,10 @@ class UpdaterTests(unittest.TestCase):
         self.app_dir_patch.start()
         self.addCleanup(self.app_dir_patch.stop)
 
-    def mock_downloads(self, content=None, digest=None):
+    def mock_downloads(self, content=None, digest=None, version="2026.10.26"):
         content = wheel_bytes() if content is None else content
         digest = hashlib.sha256(content).hexdigest() if digest is None else digest
-        metadata = {"info": {"version": "2026.10.26"}, "urls": [{
+        metadata = {"info": {"version": version}, "urls": [{
             "filename": "yt_dlp-2026.10.26-py3-none-any.whl",
             "url": "https://files.pythonhosted.org/wheel.whl",
             "digests": {"sha256": digest},
@@ -125,6 +125,26 @@ class UpdaterTests(unittest.TestCase):
 
         self.assertFalse(success)
         self.assertIn("version", message)
+        self.assertFalse((self.root / "ytdlp_core_pending").exists())
+
+    def test_zero_padded_date_version_matches_normalized_pypi_version(self):
+        content = wheel_bytes({
+            "yt_dlp/__init__.py": "",
+            "yt_dlp/version.py": "__version__ = '2026.12.06'\n",
+        })
+        with self.mock_downloads(content, version="2026.12.6"):
+            success, message = updater.upgrade_ytdlp_core()
+        self.assertTrue(success, message)
+        self.assertTrue((self.root / "ytdlp_core_pending" / "yt_dlp" / "version.py").is_file())
+
+    def test_different_numeric_version_still_cannot_be_staged(self):
+        content = wheel_bytes({
+            "yt_dlp/__init__.py": "",
+            "yt_dlp/version.py": "__version__ = '2026.12.07'\n",
+        })
+        with self.mock_downloads(content, version="2026.12.6"):
+            success, _message = updater.upgrade_ytdlp_core()
+        self.assertFalse(success)
         self.assertFalse((self.root / "ytdlp_core_pending").exists())
 
     def test_failed_staging_keeps_active_and_previous_pending_version(self):

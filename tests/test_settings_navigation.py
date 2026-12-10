@@ -42,7 +42,7 @@ class SettingsNavigationTests(unittest.TestCase):
             ), patch("ui.main_window.QTimer.singleShot"):
                 window = MainWindow()
                 try:
-                    self.assertEqual(APP_VERSION, "1.9.1")
+                    self.assertEqual(APP_VERSION, "1.10")
                     self.assertIn(
                         f"Version {APP_VERSION}",
                         [label.text() for label in window.about_tab.findChildren(QLabel)],
@@ -59,7 +59,7 @@ class SettingsNavigationTests(unittest.TestCase):
                         (1, window.naming_input),
                         (1, window.chk_audio_lyrics),
                         (2, window.v_naming_input),
-                        (2, window.v_container_combo),
+                        (3, window.v_container_combo),
                         (3, window.settings_sections.widget(3).widget()),
                         (4, window.cookies_source_combo),
                         (5, window.btn_self_diagnostics),

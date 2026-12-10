@@ -6,6 +6,8 @@ import uuid
 import re
 import sys
 import time
+import struct
+import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -191,15 +193,16 @@ def detect_platform_name(url: str) -> str:
         return "Media Service"
 
 
-def clean_media_url(url: str, keep_list: bool = False) -> str:
-    """Clean tracking params and normalize media URLs to prevent 403 Forbidden and album licensing restrictions."""
+def clean_media_url(url: str, keep_list: bool = False, preserve_music: bool = False) -> str:
+    """Strip tracking params, optionally retaining YouTube Music routing."""
     if not url:
         return url
     url = url.strip()
     if url.startswith("ytsearch"):
         return url
     if "youtube.com" in url or "youtu.be" in url:
-        url = url.replace("music.youtube.com", "www.youtube.com")
+        if not preserve_music:
+            url = url.replace("music.youtube.com", "www.youtube.com")
         try:
             parsed = urllib.parse.urlparse(url)
             params = urllib.parse.parse_qs(parsed.query)
@@ -801,6 +804,10 @@ def plan_cleanup_orphan_files(output_dir: Path | str, is_audio_playlist: bool = 
             name_lower = f.name.lower()
             if name_lower in protected_basenames:
                 continue
+            # Another worker may still be writing/remuxing these files. A small
+            # media file or thumbnail is not proof of corruption during a queue.
+            if preserve_partials and f.suffix.lower() in audio_exts | video_exts | {".webp", ".png", ".jpg", ".jpeg"}:
+                continue
 
             # 1. Temporary download fragments
             if f.suffix.lower() in (".part", ".ytdl", ".tmp", ".temp"):
@@ -832,7 +839,7 @@ def plan_cleanup_orphan_files(output_dir: Path | str, is_audio_playlist: bool = 
     return actions
 
 
-def apply_cleanup_plan(actions: list[dict[str, Any]]) -> int:
+def apply_cleanup_plan(actions: list[dict[str, Any]], target_audio_ext: str = ".mp3") -> int:
     """Apply cleanup operations previously produced by ``plan_cleanup_orphan_files``."""
     cleaned_count = 0
     for item in actions:
@@ -841,7 +848,7 @@ def apply_cleanup_plan(actions: list[dict[str, Any]]) -> int:
             if item["action"] == "delete":
                 path.unlink(missing_ok=True)
             elif item["action"] == "convert_to_audio":
-                ensure_audio_format(path, ".mp3")
+                ensure_audio_format(path, target_audio_ext)
             cleaned_count += 1
         except Exception:
             pass
@@ -1645,7 +1652,7 @@ def parse_speed_limit(limit_str: Optional[str]) -> Optional[int]:
     return int(val)
 
 
-def ensure_audio_format(path: Path, target_ext: str = ".mp3") -> Path:
+def ensure_audio_format(path: Path, target_ext: str = ".mp3", quality: Optional[str] = None) -> Path:
     """Ensure audio file is converted to target audio format if left as .mp4, .m4a or .webm container."""
     if path.suffix.lower() == target_ext.lower():
         return path
@@ -1663,8 +1670,16 @@ def ensure_audio_format(path: Path, target_ext: str = ".mp3") -> Path:
                 cmd.extend(["-c:a", "libopus", "-b:a", "160k"])
             elif target_ext.lower() == ".wav":
                 cmd.extend(["-c:a", "pcm_s16le"])
+            elif target_ext.lower() == ".m4a":
+                cmd.extend(["-c:a", "aac", "-b:a", "256k"])
+            elif target_ext.lower() == ".ogg":
+                cmd.extend(["-c:a", "libvorbis", "-q:a", "6"])
             else:
                 cmd.extend(["-c:a", "copy"])
+            if quality and str(quality).isdigit() and int(quality) > 9 and target_ext.lower() in (".mp3", ".m4a", ".opus", ".ogg"):
+                cmd = cmd[:5] + ["-c:a", {
+                    ".mp3": "libmp3lame", ".m4a": "aac", ".opus": "libopus", ".ogg": "libvorbis",
+                }[target_ext.lower()], "-b:a", f"{quality}k"]
             cmd.append(str(target_path))
 
             flags = 0
@@ -1682,6 +1697,56 @@ def ensure_audio_format(path: Path, target_ext: str = ".mp3") -> Path:
     return path
 
 
+def normalize_m4a_container(path: Path) -> None:
+    """Losslessly flatten fragmented MP4 audio before tagging for Windows players."""
+    if path.suffix.lower() != ".m4a":
+        return
+    fragmented = False
+    with path.open("rb") as source:
+        end = path.stat().st_size
+        while source.tell() + 8 <= end:
+            size, atom = struct.unpack(">I4s", source.read(8))
+            header_size = 8
+            if size == 1:
+                extended = source.read(8)
+                if len(extended) != 8:
+                    break
+                size = struct.unpack(">Q", extended)[0]
+                header_size = 16
+            if atom == b"moof":
+                fragmented = True
+                break
+            if size == 0 or size < header_size or size - header_size > end - source.tell():
+                break
+            source.seek(size - header_size, 1)
+    if not fragmented:
+        return
+
+    import subprocess
+    # Keep the staging result out of the media scan and never replace the
+    # original unless FFmpeg succeeded. Failure must reach the worker/UI.
+    with tempfile.TemporaryDirectory(prefix=".logovo-m4a-", dir=path.parent) as folder:
+        target = Path(folder) / "normalized.m4a"
+        command = [
+            get_ffmpeg_path() or "ffmpeg", "-v", "error", "-y", "-i", str(path),
+            "-map", "0", "-c", "copy", "-movflags", "+faststart", str(target),
+        ]
+        result = subprocess.run(
+            command, capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        )
+        if result.returncode or not target.is_file() or not target.stat().st_size:
+            raise RuntimeError("Could not normalize the M4A container; original file retained.")
+        for attempt in range(5):
+            try:
+                os.replace(target, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise RuntimeError("M4A container is locked by another application; original file retained.")
+                time.sleep(0.2)
+
+
 def postprocess_audio_file(
     file_path: Path | str,
     playlist_index: Optional[int] = None,
@@ -1694,6 +1759,8 @@ def postprocess_audio_file(
     settings: Optional[Any] = None,
     thumbnail_url: Optional[str] = None,
     filename_compat: Optional[str] = None,
+    target_audio_ext: str = ".mp3",
+    target_audio_quality: Optional[str] = None,
 ) -> Path:
     """Fix artwork to 1000x1000 and ID3 tags for Windows Explorer / Groove."""
     path = Path(file_path)
@@ -1701,7 +1768,11 @@ def postprocess_audio_file(
         return path
 
     if path.suffix.lower() in (".mp4", ".webm", ".mkv"):
-        path = ensure_audio_format(path, ".mp3")
+        path = (
+            ensure_audio_format(path, target_audio_ext, quality=target_audio_quality)
+            if target_audio_quality is not None else ensure_audio_format(path, target_audio_ext)
+        )
+    normalize_m4a_container(path)
 
     tag_opts = {}
     embed_all = True
@@ -1962,7 +2033,7 @@ class MediaDownloader:
         match = re.search(r"(\d+)p", quality)
         if match:
             height = match.group(1)
-            return f"bestvideo[height<={height}]+bestaudio/best[height<={height}]/bestvideo+bestaudio/best"
+            return f"bestvideo[height<={height}]+bestaudio/best[height<={height}]"
 
         return "bestvideo+bestaudio/best"
 
@@ -1995,7 +2066,7 @@ class MediaDownloader:
         if not os.path.exists(self.output_dir):
             os.makedirs(self.output_dir, exist_ok=True)
 
-        clean_url = clean_media_url(url)
+        clean_url = clean_media_url(url, preserve_music=True)
         if "spotify.com" in clean_url:
             query = f"{author} - {title}".strip(" - ") if (author or title) else ""
             if not query:
@@ -2016,7 +2087,10 @@ class MediaDownloader:
         codec = "mp3"
         quality_val: Optional[str] = "320"
         if is_audio:
-            if "FLAC" in media_type:
+            if "Original" in media_type:
+                codec = "best"
+                quality_val = None
+            elif "FLAC" in media_type:
                 codec = "flac"
                 quality_val = None
             elif "Opus" in media_type:
@@ -2028,19 +2102,32 @@ class MediaDownloader:
             elif "M4A" in media_type or "AAC" in media_type:
                 codec = "m4a"
                 quality_val = "256"
+            elif "Ogg" in media_type:
+                codec = "vorbis"
+                quality_val = "192"
+            if codec not in ("flac", "wav", "best"):
+                audio_quality = self.settings.get("audio_quality") if self.settings else None
+                if audio_quality in ("Best available", "Worst available"):
+                    # AAC q=0 in yt-dlp maps to FFmpeg q=4, often producing
+                    # 400+ kbps from an already lossy source without adding detail.
+                    quality_val = {"mp3": "0", "m4a": "256", "opus": "160", "vorbis": "192"}[codec]
+                elif audio_quality:
+                    match = re.fullmatch(r"(\d+) kbps", str(audio_quality))
+                    if match:
+                        quality_val = match[1]
 
         # Client strategies for in-flight rotation
         if is_audio:
             if cookies and cookies.get("use"):
                 client_rotations = [
-                    ["mweb", "web"],
+                    ["default", "web_music"],
                     ["web", "default"],
                     ["android", "web"],
                     ["mweb"],
                 ]
             else:
                 client_rotations = [
-                    ["android", "web"],
+                    ["default"],
                     ["web", "android"],
                     ["android_vr", "web"],
                     ["mweb", "web"],
@@ -2073,7 +2160,7 @@ class MediaDownloader:
                 "fragment": lambda n: min(2 * 2**n, 20),
             },
             "socket_timeout": 30,
-            "ignoreerrors": True,
+            "ignoreerrors": False,
             "parse_metadata": ["%(artist,uploader,creator,channel)s:%(meta_artist)s"],
             "color": "no_color",
             "http_headers": {
@@ -2107,10 +2194,7 @@ class MediaDownloader:
                 self.parent = parent
 
             def debug(self, msg: str) -> None:
-                if (
-                    "has already been recorded in the archive" in msg.lower()
-                    or "has already been downloaded" in msg.lower()
-                ):
+                if "has already been recorded in the archive" in msg.lower():
                     self.parent.was_skipped = True
 
             def warning(self, msg: str) -> None:
@@ -2369,13 +2453,24 @@ class MediaDownloader:
 
         # Postprocessors setup
         if is_audio:
-            ydl_opts["format"] = "bestaudio/best"
+            audio_quality = self.settings.get("audio_quality") if self.settings else None
+            ydl_opts["format"] = "worstaudio/worst" if audio_quality == "Worst available" and codec not in ("flac", "wav", "best") else "bestaudio/best"
+            # Prefer the actual audio bitrate over extractor quality/client labels.
+            # Container conversion is separate; do not prefer a low-rate AAC source
+            # merely because the output is M4A.
+            ydl_opts["format_sort"] = ["abr", "asr", "channels"]
+            ydl_opts["format_sort_force"] = True
             post_audio = {
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": codec,
             }
             if quality_val is not None:
                 post_audio["preferredquality"] = quality_val
+            if codec == "best":
+                # Enforce copy even if yt-dlp encounters an unknown codec and
+                # would otherwise fall back to an encoder. Unsupported remuxes
+                # must fail rather than silently compress the source again.
+                ydl_opts["postprocessor_args"] = {"extractaudio+ffmpeg_o": ["-c:a", "copy"]}
 
             ydl_opts["postprocessors"] = [post_audio]
         else:
@@ -2384,33 +2479,28 @@ class MediaDownloader:
             embed_all_v_meta = self.settings.get('embed_all_video_metadata', True) if self.settings else True
             v_meta_tags = self.settings.get('video_metadata_tags', {}) if self.settings else {}
 
-            target_container = "mkv" if v_container == "mkv" else "mp4"
+            from core.media_options import video_format_selector
+            target_container = v_container if v_container in ("mp4", "mkv", "webm") else "mp4"
+            if target_container == "webm":
+                ydl_opts["subtitlesformat"] = "vtt/best"
+            if "H.264" in media_type:
+                v_codec = "h264"
+            elif "H.265" in media_type:
+                v_codec = "h265"
+            ydl_opts["format"] = video_format_selector(quality, target_container, v_codec)
+            ydl_opts["merge_output_format"] = target_container
 
-            if v_codec == "h264" or "H.264" in media_type:
-                ydl_opts["format"] = "bestvideo[vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[vcodec^=avc]+bestaudio/bestvideo+bestaudio/best"
-                ydl_opts["merge_output_format"] = target_container
-            elif v_codec == "h265" or "H.265" in media_type:
-                ydl_opts["format"] = "bestvideo[vcodec^=hev]+bestaudio/bestvideo[vcodec^=h265]+bestaudio/bestvideo+bestaudio/best"
-                ydl_opts["merge_output_format"] = "mkv" if v_container == "mkv" else "mp4"
-            elif v_codec == "vp9_av1":
-                ydl_opts["format"] = "bestvideo[vcodec^=vp9]+bestaudio/bestvideo[vcodec^=av01]+bestaudio/bestvideo+bestaudio/best"
-                ydl_opts["merge_output_format"] = "mkv" if v_container == "mkv" else "mp4"
-            else:
-                ydl_opts["format"] = self._map_quality(quality)
-                ydl_opts["merge_output_format"] = target_container
-
-            video_pps = []
+            video_pps = [{"key": "FFmpegVideoRemuxer", "preferedformat": target_container}]
             if embed_all_v_meta or v_meta_tags.get('title_desc', True) or v_meta_tags.get('author', True):
                 add_chap = embed_all_v_meta or v_meta_tags.get('chapters', True)
                 video_pps.append({"key": "FFmpegMetadata", "add_metadata": True, "add_chapters": add_chap})
-            if embed_all_v_meta or v_meta_tags.get('thumbnail', True):
+            if target_container != "webm" and (embed_all_v_meta or v_meta_tags.get('thumbnail', True)):
                 video_pps.append({"key": "EmbedThumbnail"})
             if (embed_all_v_meta or v_meta_tags.get('subtitles', True)) and should_download_subs:
                 video_pps.append({"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False})
 
             ydl_opts["postprocessors"] = video_pps
 
-        start_time = time.time()
         success = False
 
         # In-Flight Silent Auto-Recovery loop with client rotation
@@ -2418,6 +2508,7 @@ class MediaDownloader:
         for attempt in range(max_attempts):
             try:
                 check_cancelled()
+                downloaded_files.clear()
                 self.last_error = ""
                 self.was_skipped = False
                 ydl_opts["extractor_args"]["youtube"]["player_client"] = client_rotations[attempt]
@@ -2425,8 +2516,9 @@ class MediaDownloader:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     retcode = ydl.download([clean_url])
 
-                has_downloaded_media = any(os.path.exists(f) and os.path.getsize(f) > 50000 for f in downloaded_files)
-                success = (retcode == 0 or has_downloaded_media) and not (self.last_error and not has_downloaded_media)
+                success = retcode == 0 and not self.last_error
+                if self.last_error:
+                    self.was_skipped = False
                 if success or self.was_skipped:
                     self.last_error = ""
                     break
@@ -2465,6 +2557,7 @@ class MediaDownloader:
                     "temp": outtmpl.replace(".%(ext)s", f".retry-{uuid.uuid4().hex}.%(ext)s"),
                 }
                 retry_opts["continuedl"] = False
+                downloaded_files.clear()
                 self.last_error = ""
                 with yt_dlp.YoutubeDL(retry_opts) as ydl:
                     retcode = ydl.download([clean_url])
@@ -2516,9 +2609,11 @@ class MediaDownloader:
                             if cand_url:
                                 dl_fallback_opts = dict(ydl_opts)
                                 dl_fallback_opts.pop("download_archive", None)
+                                downloaded_files.clear()
+                                self.last_error = ""
                                 with yt_dlp.YoutubeDL(dl_fallback_opts) as ydl_dl:
                                     retcode = ydl_dl.download([cand_url])
-                                    if retcode == 0:
+                                    if retcode == 0 and not self.last_error:
                                         success = True
                                         self.last_error = ""
                                         # Record mapped original VID into archive and map
@@ -2553,138 +2648,78 @@ class MediaDownloader:
         try:
             # Post-process downloaded files: crop covers / tags for audio, custom renaming for video
             processed_files: list[Path] = []
-            for fp in list(downloaded_files):
+            candidate_paths = set()
+            for fp in downloaded_files if success else ():
                 p = Path(fp)
+                if is_audio and codec == "best":
+                    if p.suffix.lower() in AUDIO_EXTS:
+                        candidate_paths.add(p)
+                    continue
                 if is_audio:
-                    exts = (".mp3", ".flac", ".m4a", ".opus", ".ogg", ".wav", ".aac", ".alac")
+                    target_ext = ".ogg" if codec == "vorbis" else f".{codec}"
                 else:
-                    exts = (".mp4", ".mkv", ".webm", ".avi", ".mov")
-                target_paths = [p] + [p.with_suffix(ext) for ext in exts]
+                    target_ext = f".{target_container}"
+                # Only the output derived from this request's yt-dlp hooks belongs
+                # to this worker. Never infer ownership from directory timestamps.
+                candidate_paths.add(p.with_suffix(target_ext))
 
-                for candidate in target_paths:
-                    if not is_audio and candidate.suffix.lower() not in exts:
-                        continue
-                    if candidate.exists() and candidate.is_file() and candidate not in processed_files:
-                        if is_audio:
-                            clean_target_author = re.sub(r'[\(\[\{]\s*read\s+desc[^\)\]\}]*[\)\]\}]', '', target_original_author or author or '', flags=re.IGNORECASE).strip()
-                            clean_target_title = re.sub(r'[\(\[\{]\s*from\s+[^)\]\}]+[\)\]\}]', '', target_original_title or title or '', flags=re.IGNORECASE).strip()
-                            if clean_target_author and clean_target_title:
-                                final_artist = clean_target_author
-                                final_title = clean_target_title
-                            else:
-                                final_artist = sanitize_extracted_artist(extracted_artist, author)
-                                final_title = extracted_title or title
-
-                            final_album = resolve_album_tag(
-                                extracted_album,
-                                os.path.basename(self.output_dir) if playlist_count else None,
-                                final_title,
-                                self.settings
-                            )
-                            candidate = postprocess_audio_file(
-                                candidate,
-                                playlist_index=playlist_index,
-                                playlist_count=playlist_count,
-                                album=final_album,
-                                artist=final_artist,
-                                title=final_title,
-                                year=extracted_year,
-                                naming_pattern=naming_pattern,
-                                settings=self.settings,
-                                thumbnail_url=extracted_thumb or thumbnail,
-                                filename_compat=target_compat,
-                            )
-                        else:
-                            v_pat = self.settings.get('video_naming_pattern', '{title}') if self.settings else '{title}'
-                            candidate = postprocess_video_file(
-                                candidate,
-                                playlist_index=playlist_index,
-                                playlist_count=playlist_count,
-                                artist=extracted_artist or author,
-                                title=extracted_title or title,
-                                resolution=extracted_resolution,
-                                fps=extracted_fps,
-                                year=extracted_year,
-                                naming_pattern=v_pat,
-                                settings=self.settings,
-                                thumbnail_url=extracted_thumb or thumbnail,
-                                filename_compat=target_compat,
-                            )
-                        processed_files.append(candidate)
-                        if should_track_playlist:
-                            append_playlist_order(self.output_dir, candidate.name)
-                            if extracted_vid or target_original_vid:
-                                update_stem_vid_map(self.output_dir, candidate.stem, vid=extracted_vid or target_original_vid, original_vid=target_original_vid or None)
-
-            # Strict validation: Accept newly created/modified files matching this download
-            if not processed_files and not self.was_skipped:
+            for candidate in sorted(candidate_paths):
+                if not candidate.is_file() or candidate in processed_files:
+                    continue
                 if is_audio:
-                    valid_exts = (".mp3", ".flac", ".m4a", ".opus", ".ogg", ".wav", ".aac", ".alac")
-                else:
-                    valid_exts = (".mp4", ".mkv", ".webm", ".avi", ".mov")
-                for f in Path(self.output_dir).glob("*.*"):
-                    if (
-                        f.is_file()
-                        and f.suffix.lower() in valid_exts
-                        and f.stat().st_size >= 500 * 1024
-                        and (
-                            f.stat().st_mtime >= start_time - 60
-                            or (hasattr(f.stat(), "st_ctime") and f.stat().st_ctime >= start_time - 60)
-                            or _author_and_title_match(f.stem, title or extracted_title, author or extracted_artist)
-                            or _author_and_title_match(f.stem, extracted_title, extracted_artist)
-                        )
-                    ):
-                        if is_audio:
-                            clean_target_author = re.sub(r'[\(\[\{]\s*read\s+desc[^\)\]\}]*[\)\]\}]', '', target_original_author or author or '', flags=re.IGNORECASE).strip()
-                            clean_target_title = re.sub(r'[\(\[\{]\s*from\s+[^)\]\}]+[\)\]\}]', '', target_original_title or title or '', flags=re.IGNORECASE).strip()
-                            if clean_target_author and clean_target_title:
-                                final_artist = clean_target_author
-                                final_title = clean_target_title
-                            else:
-                                final_artist = sanitize_extracted_artist(extracted_artist, author)
-                                final_title = extracted_title or title
+                    clean_target_author = re.sub(r'[\(\[\{]\s*read\s+desc[^\)\]\}]*[\)\]\}]', '', target_original_author or author or '', flags=re.IGNORECASE).strip()
+                    clean_target_title = re.sub(r'[\(\[\{]\s*from\s+[^)\]\}]+[\)\]\}]', '', target_original_title or title or '', flags=re.IGNORECASE).strip()
+                    if clean_target_author and clean_target_title:
+                        final_artist = clean_target_author
+                        final_title = clean_target_title
+                    else:
+                        final_artist = sanitize_extracted_artist(extracted_artist, author)
+                        final_title = extracted_title or title
 
-                            final_album = resolve_album_tag(
-                                extracted_album,
-                                os.path.basename(self.output_dir) if playlist_count else None,
-                                final_title,
-                                self.settings
-                            )
-                            f = postprocess_audio_file(
-                                f,
-                                playlist_index=playlist_index,
-                                playlist_count=playlist_count,
-                                album=final_album,
-                                artist=final_artist,
-                                title=final_title,
-                                year=extracted_year,
-                                naming_pattern=naming_pattern,
-                                settings=self.settings,
-                                thumbnail_url=extracted_thumb or thumbnail,
-                                filename_compat=target_compat,
-                            )
-                        else:
-                            v_pat = self.settings.get('video_naming_pattern', '{title}') if self.settings else '{title}'
-                            f = postprocess_video_file(
-                                f,
-                                playlist_index=playlist_index,
-                                playlist_count=playlist_count,
-                                artist=extracted_artist or author,
-                                title=extracted_title or title,
-                                resolution=extracted_resolution,
-                                fps=extracted_fps,
-                                year=extracted_year,
-                                naming_pattern=v_pat,
-                                settings=self.settings,
-                                thumbnail_url=extracted_thumb or thumbnail,
-                                filename_compat=target_compat,
-                            )
-                        processed_files.append(f)
-                        if should_track_playlist:
-                            append_playlist_order(self.output_dir, f.name)
-                            if extracted_vid or target_original_vid:
-                                update_stem_vid_map(self.output_dir, f.stem, vid=extracted_vid or target_original_vid, original_vid=target_original_vid or None)
-                        break
+                    final_album = resolve_album_tag(
+                        extracted_album,
+                        os.path.basename(self.output_dir) if playlist_count else None,
+                        final_title,
+                        self.settings
+                    )
+                    candidate = postprocess_audio_file(
+                        candidate,
+                        playlist_index=playlist_index,
+                        playlist_count=playlist_count,
+                        album=final_album,
+                        artist=final_artist,
+                        title=final_title,
+                        year=extracted_year,
+                        naming_pattern=naming_pattern,
+                        settings=self.settings,
+                        thumbnail_url=extracted_thumb or thumbnail,
+                        filename_compat=target_compat,
+                        target_audio_ext=candidate.suffix if codec == "best" else ".ogg" if codec == "vorbis" else f".{codec}",
+                        target_audio_quality=quality_val,
+                    )
+                else:
+                    v_pat = self.settings.get('video_naming_pattern', '{title}') if self.settings else '{title}'
+                    candidate = postprocess_video_file(
+                        candidate,
+                        playlist_index=playlist_index,
+                        playlist_count=playlist_count,
+                        artist=extracted_artist or author,
+                        title=extracted_title or title,
+                        resolution=extracted_resolution,
+                        fps=extracted_fps,
+                        year=extracted_year,
+                        naming_pattern=v_pat,
+                        settings=self.settings,
+                        thumbnail_url=extracted_thumb or thumbnail,
+                        filename_compat=target_compat,
+                    )
+                if not candidate.is_file() or candidate.stat().st_size == 0:
+                    raise RuntimeError("The downloaded file disappeared during post-processing.")
+                processed_files.append(candidate)
+                if should_track_playlist:
+                    append_playlist_order(self.output_dir, candidate.name)
+                    if extracted_vid or target_original_vid:
+                        update_stem_vid_map(self.output_dir, candidate.stem, vid=extracted_vid or target_original_vid, original_vid=target_original_vid or None)
 
             if processed_files:
                 success = True
@@ -2724,6 +2759,4 @@ class MediaDownloader:
             print(f"EXCEPTION IN POSTPROCESS: {e}")
             traceback.print_exc()
             cleanup_orphan_files(self.output_dir, is_audio_playlist=False, preserve_partials=True)
-            if success:
-                return True, "", self.was_skipped
             return False, str(e), False

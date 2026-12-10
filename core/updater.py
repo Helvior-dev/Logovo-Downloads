@@ -91,6 +91,13 @@ def check_latest_ytdlp_version() -> tuple[bool, str, str]:
         print(f"Error checking for yt-dlp updates: {e}")
     return False, installed, installed
 
+def _version_identity(version: str):
+    """PyPI normalizes date versions: 2026.12.6 and 2026.12.06 are equal."""
+    if re.fullmatch(r"\d+(?:\.\d+)*", version):
+        return tuple(int(part) for part in version.split("."))
+    return version
+
+
 def upgrade_ytdlp_core() -> tuple[bool, str]:
     """
     Downloads and extracts the latest yt-dlp wheel directly into AppData/Logovo-Dushnil/Logovo-Downloads/ytdlp_core.
@@ -141,7 +148,7 @@ def upgrade_ytdlp_core() -> tuple[bool, str]:
             return False, "Downloaded package did not contain a complete yt_dlp core."
         version_source = (staging_dir / "yt_dlp" / "version.py").read_text(encoding="utf-8")
         version_match = re.search(r"^__version__\s*=\s*['\"]([^'\"]+)['\"]", version_source, re.MULTILINE)
-        if not version_match or version_match.group(1) != target_version:
+        if not version_match or _version_identity(version_match.group(1)) != _version_identity(target_version):
             return False, "Downloaded yt-dlp wheel version does not match PyPI metadata."
 
         pending_update = get_ytdlp_core_dir().with_name("ytdlp_core_pending")

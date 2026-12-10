@@ -332,7 +332,13 @@ def _analyze_playlist_sync(
         entry["playlist_index"] = count - index
         entry["playlist_count"] = count
         entry["media_type_category"] = media_type_category
-        entry["media_type"] = "Audio (Best)" if is_audio else "Video (Best)"
+        from core.media_options import AUDIO_FORMATS
+        audio_format = playlist.get("audio_format", "mp3")
+        audio_label = next((value for value in AUDIO_FORMATS if value.lower() == audio_format), "MP3")
+        entry["media_type"] = (
+            f"Audio ({audio_label})" if is_audio and audio_format != "mp3"
+            else "Audio (Best)" if is_audio else "Video (Best)"
+        )
         if format_compat:
             entry["format_compat"] = format_compat
 
@@ -435,7 +441,7 @@ class SyncPlaylistWorker(QThread):
 
             cleanup_actions = plan_cleanup_orphan_files(
                 out_dir,
-                is_audio_playlist=(media_type_category == "Audio"),
+                is_audio_playlist=(media_type_category == "Audio" and self.p_dict.get("audio_format") != "original"),
             )
             if self.redownload_from_scratch:
                 redownload_names = set(redownload_files)
@@ -504,7 +510,14 @@ class ApplyPlaylistSyncWorker(QThread):
                 clear_kept_orphans(out_dir)
 
             is_audio = self.plan.playlist.get("media_type", "Audio") == "Audio"
-            apply_cleanup_plan(self.plan.cleanup_actions)
+            audio_format = self.plan.playlist.get("audio_format", "mp3")
+            from core.media_options import AUDIO_FORMATS
+            target_audio_ext = f".{audio_format}" if is_audio and audio_format != "original" and audio_format in tuple(value.lower() for value in AUDIO_FORMATS) else ".mp3"
+            cleanup_actions = [
+                item for item in self.plan.cleanup_actions
+                if audio_format != "original" or item["action"] != "convert_to_audio"
+            ]
+            apply_cleanup_plan(cleanup_actions, target_audio_ext=target_audio_ext)
 
             cover_mode = self.settings.get("playlist_cover_mode", "both") if self.settings else "both"
             if self.plan.preview.get("thumbnail") and cover_mode != "none":
@@ -519,7 +532,7 @@ class ApplyPlaylistSyncWorker(QThread):
 
             conversion_names = {
                 Path(item["path"]).name
-                for item in self.plan.cleanup_actions
+                for item in cleanup_actions
                 if item["action"] == "convert_to_audio"
             }
             deleted_files = []
@@ -527,7 +540,7 @@ class ApplyPlaylistSyncWorker(QThread):
             for filename in self.selected_orphans:
                 path = out_dir / filename
                 if not path.exists() and filename in conversion_names:
-                    path = path.with_suffix(".mp3")
+                    path = path.with_suffix(target_audio_ext)
                 if not path.exists():
                     continue
                 try:

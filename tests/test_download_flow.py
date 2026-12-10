@@ -85,6 +85,300 @@ class DownloadFlowTests(unittest.TestCase):
         FakeYoutubeDL.search_result = {}
         FakeYoutubeDL.extract_error = None
 
+    def test_original_mode_preserves_dynamic_extension_and_forces_copy_without_bitrate(self):
+        for extension in ("m4a", "opus", "mp3"):
+            with self.subTest(extension=extension), tempfile.TemporaryDirectory() as folder:
+                FakeYoutubeDL.instances = []
+                root = Path(folder)
+                app_dir = root / "data"
+                app_dir.mkdir()
+                path = root / f"song.{extension}"
+                FakeYoutubeDL.actions = [finish_with_file(path, {"title": "Song"})]
+                with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
+                    "core.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL
+                ), patch("core.downloader.postprocess_audio_file", side_effect=lambda path, **_kwargs: path) as postprocess:
+                    result = make_downloader(root, SettingsStub({"audio_quality": "Worst available"})).download(
+                        "https://example.org/song", media_type="Audio (Original)"
+                    )
+                self.assertTrue(result[0])
+                options = FakeYoutubeDL.instances[0].options
+                self.assertEqual(options["format"], "bestaudio/best")
+                self.assertEqual(options["postprocessors"], [{"key": "FFmpegExtractAudio", "preferredcodec": "best"}])
+                self.assertEqual(options["postprocessor_args"], {"extractaudio+ffmpeg_o": ["-c:a", "copy"]})
+                self.assertEqual(postprocess.call_args.args[0], path)
+                self.assertEqual(postprocess.call_args.kwargs["target_audio_ext"], f".{extension}")
+                self.assertIsNone(postprocess.call_args.kwargs["target_audio_quality"])
+
+    def test_best_audio_uses_default_clients_and_bitrate_first_sorting(self):
+        from yt_dlp import YoutubeDL
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            app_dir = root / "data"
+            app_dir.mkdir()
+            target = root / "song.m4a"
+            FakeYoutubeDL.actions = [finish_with_file(target, {"title": "Song"})]
+            with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
+                "core.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL
+            ), patch("core.downloader.postprocess_audio_file", side_effect=lambda path, **_kwargs: path), patch(
+                "core.downloader.cleanup_orphan_files"
+            ):
+                result = make_downloader(root, SettingsStub({"audio_quality": "Best available"})).download(
+                    "https://www.youtube.com/watch?v=track", media_type="Audio (M4A)"
+                )
+            self.assertTrue(result[0])
+            options = FakeYoutubeDL.instances[-1].options
+            self.assertEqual(FakeYoutubeDL.player_clients[-1], ["default"])
+            self.assertEqual(options["postprocessors"][0]["preferredquality"], "256")
+            self.assertTrue(options["format_sort_force"])
+            with YoutubeDL({
+                "quiet": True, "format_sort": options["format_sort"], "format_sort_force": True,
+            }) as ydl:
+                info = {"formats": [
+                    {"format_id": "high", "url": "https://example.org/high", "ext": "webm",
+                     "vcodec": "none", "acodec": "opus", "abr": 160, "asr": 48000, "quality": 0},
+                    {"format_id": "low", "url": "https://example.org/low", "ext": "m4a",
+                     "vcodec": "none", "acodec": "mp4a.40.5", "abr": 48, "asr": 22050, "quality": 10},
+                ]}
+                ydl.sort_formats(info)
+                selected = list(ydl.build_format_selector(options["format"])({
+                    "formats": info["formats"], "has_merged_format": False, "incomplete_formats": False,
+                }))
+                self.assertEqual(selected[0]["format_id"], "high")
+
+    def test_failed_m4a_request_never_claims_a_recent_neighbor_track(self):
+        for return_code in (0, 1):
+            with self.subTest(return_code=return_code), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                output_dir = root / "media"
+                output_dir.mkdir()
+                app_dir = root / "data"
+                app_dir.mkdir()
+                neighbor = output_dir / "Angelrot - virtuex.m4a"
+                original = b"neighbor audio" * 50000
+                neighbor.write_bytes(original)
+                FakeYoutubeDL.instances = []
+                FakeYoutubeDL.actions = [lambda *_args: return_code] * 4
+                with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
+                    "core.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL
+                ), patch("core.downloader.postprocess_audio_file") as postprocess, patch(
+                    "core.downloader.cleanup_orphan_files"
+                ), patch("core.downloader.time.sleep"):
+                    result = make_downloader(output_dir).download(
+                        "https://www.youtube.com/watch?v=missing",
+                        media_type="Audio (M4A)", title="All I Need", author="Fullempty",
+                    )
+                self.assertFalse(result[0])
+                self.assertFalse(result[2])
+                self.assertEqual(neighbor.read_bytes(), original)
+                postprocess.assert_not_called()
+
+    def test_parallel_playlist_failure_does_not_steal_another_workers_file(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier, Lock
+
+        barrier = Barrier(5)
+        lock = Lock()
+        attempts = {}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output_dir = root / "media"
+            output_dir.mkdir()
+            app_dir = root / "data"
+            app_dir.mkdir()
+
+            class ParallelYoutubeDL:
+                def __init__(self, options):
+                    self.options = options
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def download(self, urls):
+                    number = int(urls[0].rsplit("=", 1)[1])
+                    with lock:
+                        attempts[number] = attempts.get(number, 0) + 1
+                        attempt = attempts[number]
+                    if number == 0:
+                        if attempt == 1:
+                            barrier.wait(timeout=10)
+                        self.options["logger"].error("Network error")
+                        return 1
+                    path = output_dir / f"raw-{number}.m4a"
+                    path.write_bytes(bytes([number]) * (600 * 1024))
+                    barrier.wait(timeout=10)
+                    event = {
+                        "status": "finished", "filename": str(path), "filepath": str(path),
+                        "info_dict": {"id": str(number), "title": f"Song {number}", "artist": f"Artist {number}"},
+                    }
+                    for hook in self.options["progress_hooks"]:
+                        hook(event)
+                    return 0
+
+            def download(number):
+                return make_downloader(output_dir).download(
+                    f"https://www.youtube.com/watch?v={number}", media_type="Audio (M4A)",
+                    title=f"Song {number}", author=f"Artist {number}",
+                    naming_pattern="{artist} - {title}",
+                )
+
+            with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
+                "core.downloader.yt_dlp.YoutubeDL", ParallelYoutubeDL
+            ), patch("core.downloader.fix_m4a_cover"), patch("core.downloader.fix_m4a_tags"), patch(
+                "core.downloader.cleanup_orphan_files"
+            ), patch("core.downloader.time.sleep"), ThreadPoolExecutor(max_workers=5) as pool:
+                results = list(pool.map(download, range(5)))
+
+            self.assertEqual([result[0] for result in results], [False, True, True, True, True])
+            self.assertEqual(len(list(output_dir.glob("*.m4a"))), 4)
+            for number in range(1, 5):
+                self.assertEqual(
+                    (output_dir / f"Artist {number} - Song {number}.m4a").read_bytes(),
+                    bytes([number]) * (600 * 1024),
+                )
+
+    def test_m4a_request_processes_only_its_target_format_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output_dir = root / "media"
+            output_dir.mkdir()
+            app_dir = root / "data"
+            app_dir.mkdir()
+            target = output_dir / "song.m4a"
+            old_mp3 = output_dir / "song.mp3"
+            old_mp3.write_bytes(b"existing MP3")
+            FakeYoutubeDL.actions = [finish_with_file(target, {"id": "track", "title": "Song"})]
+            with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
+                "core.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL
+            ), patch("core.downloader.postprocess_audio_file", side_effect=lambda path, **_kwargs: path) as postprocess, patch(
+                "core.downloader.cleanup_orphan_files"
+            ):
+                result = make_downloader(output_dir).download(
+                    "https://www.youtube.com/watch?v=track", media_type="Audio (M4A)"
+                )
+            self.assertTrue(result[0])
+            postprocess.assert_called_once()
+            self.assertEqual(postprocess.call_args.args[0], target)
+            self.assertEqual(old_mp3.read_bytes(), b"existing MP3")
+
+    def test_postprocessing_failure_or_missing_result_cannot_report_success(self):
+        for failure in ("exception", "missing"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                app_dir = root / "data"
+                app_dir.mkdir()
+                target = root / "song.m4a"
+                FakeYoutubeDL.actions = [finish_with_file(target, {"title": "Song"})]
+
+                def postprocess(path, **_kwargs):
+                    if failure == "exception":
+                        raise RuntimeError("Postprocessing failed")
+                    return root / "nonexistent.m4a"
+
+                with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
+                    "core.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL
+                ), patch("core.downloader.postprocess_audio_file", side_effect=postprocess), patch(
+                    "core.downloader.cleanup_orphan_files"
+                ), patch("traceback.print_exc"):
+                    result = make_downloader(root).download(
+                        "https://example.org/song", media_type="Audio (M4A)"
+                    )
+                self.assertFalse(result[0])
+                self.assertTrue(result[1])
+
+    def test_audio_output_formats_and_configured_bitrate(self):
+        cases = (
+            ("MP3", "mp3", "mp3"), ("M4A", "m4a", "m4a"),
+            ("Opus", "opus", "opus"), ("Ogg", "ogg", "vorbis"),
+            ("FLAC", "flac", "flac"), ("WAV", "wav", "wav"),
+        )
+        for label, extension, codec in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as folder:
+                FakeYoutubeDL.instances = []
+                root = Path(folder)
+                output_dir = root / "media"
+                output_dir.mkdir()
+                app_dir = root / "data"
+                app_dir.mkdir()
+                media_path = output_dir / f"song.{extension}"
+                FakeYoutubeDL.actions = [finish_with_file(media_path, {"title": "Song"})]
+                with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
+                    "core.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL
+                ), patch("core.downloader.postprocess_audio_file", side_effect=lambda path, **_kwargs: path), patch(
+                    "core.downloader.cleanup_orphan_files"
+                ):
+                    result = make_downloader(output_dir, SettingsStub({"audio_quality": "128 kbps"})).download(
+                        "https://example.org/song", media_type=f"Audio ({label})"
+                    )
+                self.assertTrue(result[0])
+                processor = FakeYoutubeDL.instances[0].options["postprocessors"][0]
+                self.assertEqual(processor["preferredcodec"], codec)
+                if codec in ("flac", "wav"):
+                    self.assertNotIn("preferredquality", processor)
+                else:
+                    self.assertEqual(processor["preferredquality"], "128")
+
+    def test_webm_output_applies_codec_height_and_skips_unsupported_cover_embedding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output_dir = root / "media"
+            output_dir.mkdir()
+            app_dir = root / "data"
+            app_dir.mkdir()
+            media_path = output_dir / "clip.webm"
+            FakeYoutubeDL.actions = [finish_with_file(media_path, {"title": "Clip"})]
+            with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
+                "core.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL
+            ), patch("core.downloader.postprocess_video_file", side_effect=lambda path, **_kwargs: path), patch(
+                "core.downloader.cleanup_orphan_files"
+            ):
+                result = make_downloader(output_dir, SettingsStub({
+                    "video_container": "webm", "video_codec": "av1",
+                })).download("https://example.org/clip", media_type="Video (Best)", quality="480p")
+            self.assertTrue(result[0])
+            options = FakeYoutubeDL.instances[0].options
+            self.assertEqual(options["merge_output_format"], "webm")
+            self.assertEqual(options["format"].count("[height<=480]"), 2)
+            self.assertIn("av01|av1", options["format"])
+            self.assertIn("opus|vorbis", options["format"])
+            self.assertNotIn({"key": "EmbedThumbnail"}, options["postprocessors"])
+            self.assertEqual(options["postprocessors"][0], {
+                "key": "FFmpegVideoRemuxer", "preferedformat": "webm",
+            })
+
+    def test_m4a_download_uses_m4a_extraction_and_postprocessing(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir) / "downloads"
+            output_dir.mkdir()
+            app_dir = Path(temp_dir) / "app-data"
+            app_dir.mkdir()
+            media_path = output_dir / "song.m4a"
+            FakeYoutubeDL.actions = [finish_with_file(media_path, {
+                "id": "abcdefghijk", "title": "Song", "artist": "Artist",
+            })]
+
+            with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
+                "core.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL
+            ), patch("core.downloader.postprocess_audio_file", side_effect=lambda path, **_kwargs: path) as postprocess, patch(
+                "core.downloader.cleanup_orphan_files"
+            ):
+                result = make_downloader(output_dir).download(
+                    "https://www.youtube.com/watch?v=abcdefghijk",
+                    media_type="Audio (M4A)",
+                )
+
+            self.assertEqual(result, (True, "", False))
+            self.assertEqual(FakeYoutubeDL.instances[0].options["postprocessors"], [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "m4a",
+                "preferredquality": "256",
+            }])
+            self.assertEqual(postprocess.call_args.args[0], media_path)
+            self.assertEqual(postprocess.call_args.kwargs["target_audio_ext"], ".m4a")
+
     def test_interrupted_download_preserves_partial_file_for_resume(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir) / "downloads"
@@ -387,12 +681,14 @@ class DownloadFlowTests(unittest.TestCase):
             options = FakeYoutubeDL.instances[0].options
             self.assertEqual(options["cookiesfrombrowser"], ("firefox",))
             self.assertEqual(options["merge_output_format"], "mkv")
-            self.assertIn("vcodec^=avc", options["format"])
+            self.assertIn("vcodec~='^(avc|h264)'", options["format"])
+            self.assertEqual(options["format"].count("[height<=1080]"), 2)
             self.assertEqual(options["subtitleslangs"], ["en", "en.*", "en-*"])
             self.assertFalse(options["writeautomaticsub"])
             self.assertEqual(
                 options["postprocessors"],
                 [
+                    {"key": "FFmpegVideoRemuxer", "preferedformat": "mkv"},
                     {"key": "FFmpegMetadata", "add_metadata": True, "add_chapters": True},
                     {"key": "EmbedThumbnail"},
                     {"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False},
@@ -430,7 +726,7 @@ class DownloadFlowTests(unittest.TestCase):
             self.assertEqual(result, (True, "", False))
             self.assertEqual(
                 FakeYoutubeDL.instances[0].options["format"],
-                "bestvideo+bestaudio/best",
+                "bestvideo[vcodec~='^(avc|h264|hev|h265|av01|av1)']+bestaudio[acodec~='^(mp4a|aac)']/best[vcodec~='^(avc|h264|hev|h265|av01|av1)'][acodec~='^(mp4a|aac)']",
             )
 
     def test_video_quality_mapping_never_falls_back_to_audio_only(self):
@@ -441,7 +737,7 @@ class DownloadFlowTests(unittest.TestCase):
             "Best Audio": "bestvideo+bestaudio/best",
             "Worst": "worstvideo+worstaudio/worst",
             "Worst Audio": "worstvideo+worstaudio/worst",
-            "720p (HD)": "bestvideo[height<=720]+bestaudio/best[height<=720]/bestvideo+bestaudio/best",
+            "720p (HD)": "bestvideo[height<=720]+bestaudio/best[height<=720]",
         }
 
         for quality, expected in cases.items():
@@ -453,12 +749,12 @@ class DownloadFlowTests(unittest.TestCase):
             (
                 "h265",
                 "mp4",
-                "bestvideo[vcodec^=hev]+bestaudio/bestvideo[vcodec^=h265]+bestaudio/bestvideo+bestaudio/best",
+                "bestvideo[vcodec~='^(hev|h265)']+bestaudio[acodec~='^(mp4a|aac)']/best[vcodec~='^(hev|h265)'][acodec~='^(mp4a|aac)']",
             ),
             (
                 "vp9_av1",
                 "mkv",
-                "bestvideo[vcodec^=vp9]+bestaudio/bestvideo[vcodec^=av01]+bestaudio/bestvideo+bestaudio/best",
+                "bestvideo[vcodec~='^(vp9|vp09|av01|av1)']+bestaudio/best[vcodec~='^(vp9|vp09|av01|av1)']",
             ),
         )
         for codec, container, expected_format in cases:
@@ -588,6 +884,7 @@ class DownloadFlowTests(unittest.TestCase):
             self.assertEqual(result, (True, "", False))
             validate.assert_called_once_with(str(cookie_file))
             self.assertEqual(FakeYoutubeDL.instances[0].options["cookiefile"], str(cookie_file))
+            self.assertIn("web_music", FakeYoutubeDL.player_clients[0])
 
     def test_invalid_existing_cookie_file_is_omitted_from_ytdlp_options(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -713,7 +1010,7 @@ class DownloadFlowTests(unittest.TestCase):
 
             self.assertEqual(result, (True, "", False))
             self.assertEqual(FakeYoutubeDL.player_clients[:2], [
-                ["android", "web"],
+                ["default"],
                 ["web", "android"],
             ])
             sleep.assert_called_once_with(0.3)
@@ -748,7 +1045,7 @@ class DownloadFlowTests(unittest.TestCase):
                 reason="Unknown error occurred.",
             )
 
-    def test_nonzero_ytdlp_code_is_accepted_when_a_valid_media_file_exists(self):
+    def test_nonzero_ytdlp_code_does_not_accept_an_unfinished_media_file(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir) / "downloads"
             output_dir.mkdir()
@@ -767,19 +1064,45 @@ class DownloadFlowTests(unittest.TestCase):
                     hook(event)
                 return 1
 
-            FakeYoutubeDL.actions = [finish_partial]
+            FakeYoutubeDL.actions = [finish_partial] * 4
 
             with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
                 "core.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL
             ), patch("core.downloader.postprocess_audio_file", side_effect=lambda path, **_kwargs: path), patch(
                 "core.downloader.cleanup_orphan_files"
-            ), patch("core.downloader.log_failed_download") as log_failure:
+            ), patch("core.downloader.log_failed_download") as log_failure, patch("core.downloader.time.sleep"):
                 downloader = make_downloader(output_dir)
                 result = downloader.download("https://www.youtube.com/watch?v=abcdefghijk")
 
-            self.assertEqual(result, (True, "", False))
+            self.assertFalse(result[0])
             self.assertTrue(media_path.exists())
-            log_failure.assert_not_called()
+            log_failure.assert_called_once()
+
+    def test_postprocessor_error_is_not_hidden_by_downloaded_file_or_already_downloaded_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            app_dir = root / "data"
+            app_dir.mkdir()
+            path = root / "track.m4a"
+
+            def fail_fixup(ydl, urls):
+                finish_with_file(path, {"title": "Track"})(ydl, urls)
+                ydl.options["logger"].debug("track.m4a has already been downloaded")
+                ydl.options["logger"].error("Postprocessing: container replacement failed")
+                return 0
+
+            FakeYoutubeDL.actions = [fail_fixup] * 4
+            with patch("core.settings.get_app_data_dir", return_value=app_dir), patch(
+                "core.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL
+            ), patch("core.downloader.postprocess_audio_file") as postprocess, patch(
+                "core.downloader.time.sleep"
+            ):
+                result = make_downloader(root).download("https://example.org/track", media_type="Audio (M4A)")
+            self.assertFalse(result[0])
+            self.assertFalse(result[2])
+            self.assertIn("container replacement failed", result[1])
+            postprocess.assert_not_called()
+            self.assertFalse(FakeYoutubeDL.instances[-1].options["ignoreerrors"])
 
     def test_unavailable_audio_searches_for_a_matching_reupload(self):
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -7,6 +7,15 @@ from core.downloader import cleanup_orphan_files, plan_cleanup_orphan_files
 
 
 class CleanupOrphanFilesTests(unittest.TestCase):
+    def test_queue_cleanup_does_not_delete_another_workers_small_media_or_thumbnail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            names = ("track.temp.m4a", "track.m4a", "track.mp3", "track.webp", "track.part")
+            for name in names:
+                (root / name).write_bytes(b"in progress")
+            self.assertEqual(cleanup_orphan_files(root, preserve_partials=True), 0)
+            self.assertTrue(all((root / name).is_file() for name in names))
+
     def test_removes_temporary_files_and_thumbnails_but_keeps_service_files(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir)

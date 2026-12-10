@@ -4,6 +4,24 @@ Changes are recorded from the existing 1.8.11 project baseline onward. Earlier r
 
 ## Unreleased
 
+## 1.10 — 2026-12-10
+
+### Added
+- Original audio mode preserves source AAC/Opus without audio re-encoding; format choices and separate audio/video quality profiles are available in Settings, Downloads and tracked playlists.
+- MP3, M4A, Opus, Ogg, FLAC and WAV output choices; MP4, MKV and WebM video containers with compatible codec and maximum-resolution controls.
+
+### Fixed
+- Prevent workers from processing neighboring tracks or reporting unfinished/postprocessing-failed files as successful.
+- Normalize fragmented M4A with lossless stream copy for Windows compatibility; avoid excessive AAC best-mode VBR output.
+- Preserve YouTube Music album routing and authenticated audio-only preview; enable EJS challenge solving and music-client requests.
+- Accept equivalent zero-padded yt-dlp date versions without disabling SHA-256 verification.
+- Expand Quality settings to the available width, with two columns on wide windows and a single column on compact windows.
+
+### Build
+- Pin the release build to yt-dlp 2026.12.6; retain bundled FFmpeg/FFprobe, Deno and third-party notices.
+
+## Earlier baseline work (previously Unreleased)
+
 ### Fixed
 - Apply restored settings to the active settings manager and refresh the Settings tab after importing a backup.
 - Stop active yt-dlp downloads cooperatively without losing their worker tracking or marking them as failures.

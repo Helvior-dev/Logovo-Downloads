@@ -4,6 +4,7 @@ import tempfile
 import datetime
 from pathlib import Path
 from core.settings import get_app_data_dir
+from core.media_options import AUDIO_FORMATS
 
 class PlaylistsManager:
     def __init__(self):
@@ -76,7 +77,8 @@ class PlaylistsManager:
         thumbnail: str = "",
         track_count: int = 0,
         media_type: str = "Audio",
-        format_compat: str = "windows"
+        format_compat: str = "windows",
+        audio_format: str = "mp3",
     ) -> dict:
         now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         
@@ -89,6 +91,7 @@ class PlaylistsManager:
                     p['thumbnail'] = thumbnail
                 p['track_count'] = track_count or p.get('track_count', 0)
                 p['media_type'] = media_type
+                p['audio_format'] = audio_format if audio_format in tuple(value.lower() for value in AUDIO_FORMATS) else "mp3"
                 if format_compat:
                     p['format_compat'] = format_compat
                 p['last_synced'] = now_str
@@ -108,6 +111,7 @@ class PlaylistsManager:
             'thumbnail': thumbnail,
             'track_count': track_count,
             'media_type': media_type,
+            'audio_format': audio_format if audio_format in tuple(value.lower() for value in AUDIO_FORMATS) else "mp3",
             'format_compat': format_compat or 'windows',
             'last_synced': now_str
         }
@@ -120,6 +124,16 @@ class PlaylistsManager:
             except Exception:
                 pass
         return item
+
+    def set_audio_format(self, url: str, audio_format: str) -> bool:
+        if audio_format not in tuple(value.lower() for value in AUDIO_FORMATS):
+            return False
+        for playlist in self.playlists:
+            if playlist.get('url') == url and playlist.get('media_type', 'Audio') == 'Audio':
+                playlist['audio_format'] = audio_format
+                self.save()
+                return True
+        return False
 
     def remove_playlist(self, url: str) -> bool:
         initial_len = len(self.playlists)

@@ -1,5 +1,6 @@
 import os
 import json
+from copy import deepcopy
 from pathlib import Path
 
 APP_NAME = "Logovo-Downloads"
@@ -60,6 +61,11 @@ class SettingsManager:
             'video_naming_pattern': '{title}',
             'video_container': 'mp4',
             'video_codec': 'auto',
+            'audio_format': 'mp3',
+            'audio_quality': 'Best available',
+            'video_quality': 'Best available',
+            'audio_quality_settings': {},
+            'video_quality_settings': {},
             'embed_all_video_metadata': True,
             'video_metadata_tags': {
                 'title_desc': True,
@@ -91,7 +97,7 @@ class SettingsManager:
             try:
                 with open(self.settings_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                    merged = self.default_settings.copy()
+                    merged = deepcopy(self.default_settings)
 
                     # Migrate legacy cookie setting names used by earlier builds.
                     for old_key, new_key in (
@@ -106,13 +112,25 @@ class SettingsManager:
                     # Ensure nested dicts are updated properly
                     if 'quality_settings' in data:
                         merged['quality_settings'].update(data['quality_settings'])
-                        del data['quality_settings']
+                        if 'video_quality_settings' not in data:
+                            from core.media_options import normalize_video_quality
+                            data['video_quality_settings'] = {
+                                platform: normalize_video_quality(value)
+                                for platform, value in data['quality_settings'].items()
+                                if normalize_video_quality(value) != "Best available"
+                            }
+                        if 'audio_quality_settings' not in data:
+                            data['audio_quality_settings'] = {
+                                platform: "Worst available"
+                                for platform, value in data['quality_settings'].items()
+                                if value == "Worst Audio"
+                            }
                         
                     merged.update(data)
                     return merged
             except Exception:
-                return self.default_settings.copy()
-        return self.default_settings.copy()
+                return deepcopy(self.default_settings)
+        return deepcopy(self.default_settings)
 
     def reload(self):
         self.settings = self.load()

@@ -45,7 +45,7 @@ class QueueStateTests(unittest.TestCase):
     def test_pending_item_keeps_download_settings_before_first_start(self):
         class Settings:
             def get(self, key, default=None):
-                return {"download_path": "C:/downloads", "video_codec": "h264"}.get(key, default)
+                return {"download_path": "C:/downloads", "video_codec": "h264", "video_quality": "720p"}.get(key, default)
 
             def get_quality(self, platform):
                 return "720p"

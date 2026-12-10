@@ -42,7 +42,7 @@ def _validate_backup_file(path: Path) -> None:
     if path.name == 'settings.json':
         if not isinstance(data, dict):
             raise ValueError('settings.json must contain an object')
-        for key in ('quality_settings', 'audio_metadata_tags', 'video_metadata_tags'):
+        for key in ('quality_settings', 'audio_quality_settings', 'video_quality_settings', 'audio_metadata_tags', 'video_metadata_tags'):
             if key in data and not isinstance(data[key], dict):
                 raise ValueError(f'{key} must contain an object')
     elif not isinstance(data, list) or not all(isinstance(item, dict) for item in data):

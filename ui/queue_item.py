@@ -272,10 +272,10 @@ class QueueItemWidget(QWidget):
         self.format_combo = QComboBox()
         self.format_combo.setFixedWidth(145)
         self.format_combo.setFixedHeight(28)
-        self.format_combo.setMaxVisibleItems(6)
+        self.format_combo.setMaxVisibleItems(8)
         
         if media_category == "Audio":
-            default_audio = ["Audio (Best)", "Audio (MP3)", "Audio (FLAC)", "Audio (M4A)", "Audio (Opus)", "Audio (WAV)"]
+            default_audio = ["Audio (Best)", "Audio (MP3)", "Audio (FLAC)", "Audio (M4A)", "Audio (Opus)", "Audio (Ogg)", "Audio (WAV)", "Audio (Original)"]
             available = [f for f in formats_from_preview if f.startswith("Audio")] if formats_from_preview else []
             for f in default_audio:
                 if f not in available:
@@ -462,7 +462,7 @@ class QueueItemWidget(QWidget):
             self.format_combo.setCurrentText("Video (Best)")
             self.item_data['media_type'] = "Video (Best)"
         else:
-            items = ["Audio (Best)", "Audio (MP3)", "Audio (FLAC)", "Audio (M4A)", "Audio (Opus)", "Audio (WAV)"]
+            items = ["Audio (Best)", "Audio (MP3)", "Audio (FLAC)", "Audio (M4A)", "Audio (Opus)", "Audio (Ogg)", "Audio (WAV)", "Audio (Original)"]
             self.format_combo.addItems(items)
             self.format_combo.setCurrentText("Audio (Best)")
             self.item_data['media_type'] = "Audio (Best)"
