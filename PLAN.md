@@ -19,6 +19,6 @@ Statuses: **DONE** = checked in the scope stated; **TODO** = work remains; **BLO
 ## Independent tasks
 - **BLOCKED — packaged v1.10 startup.** Windows Application Control returns WinError 4551. Need a permitted execution environment or an appropriate trusted signing/distribution process; do not disable/bypass policy or claim startup success.
 - **CONSENT — album track-number ordering.** Read-only Clancy comparison found reversed numbering in all three variants. Confirm album-order behavior versus reverse-chronological playlist behavior before changing code; separately authorize edits to existing media tags.
-- **DONE — reorganize project documentation.** Checked presence/roles of README, AGENTS, CHANGELOG, historical state and existing third-party notices; created specification, plan and license inventory, renamed/condensed progress.
+- **DONE — reorganize project documentation.** Checked README, CHANGELOG and existing third-party notices; maintain SPEC/PLAN/PROGRESS/AGENTS together, with runnable source and offline-test commands.
 - **TODO — verify distribution license completeness.** Independent of M4A; compare exact installed Python package versions and transitive licenses against a fresh distribution and `THIRD_PARTY.md`; do not infer license status from package names. No package installs required for documentation.
 - **IDEA — expand packaged/network integration coverage.** Independent of format-specific tests; prioritize only if release validation is requested.
